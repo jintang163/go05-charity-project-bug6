@@ -305,6 +305,19 @@ func (m *MemoryStore) ApplyRefund(ctx context.Context, d model.Donation, p model
 	if !ok {
 		return model.Donation{}, model.Project{}, model.ErrNotFound
 	}
+	// Re-check the donation's status under the write lock, together with the
+	// ledger mutation. The status guard in DonationService.Refund is a
+	// check-then-act over a stale snapshot: two concurrent refunds of the same
+	// confirmed donation both read "confirmed", both pass, and both land under
+	// the lock below. Re-reading the live record here collapses that race into
+	// one locked operation so a donation can only transition out of confirmed
+	// once; the second refund observes the now-refunded record and returns a
+	// conflict without persisting any ledger entry or raised deduction.
+	if existing, ok := m.donations[d.ID]; ok {
+		if existing.Status != model.DonationConfirmed {
+			return model.Donation{}, model.Project{}, model.ErrDonationNotConfirmed
+		}
+	}
 	available := curP.RaisedCents - curP.SpentCents
 	if d.AmountCents > available {
 		return model.Donation{}, model.Project{}, model.ErrInsufficientBalance

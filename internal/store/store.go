@@ -89,6 +89,14 @@ type Store interface {
 	// check-then-act in DonationService into one locked operation so two
 	// concurrent instant donations can never both pass the cap and land.
 	ApplyConfirmedDonation(ctx context.Context, d model.Donation, p model.Project, u model.User, entry model.LedgerEntry, rec *model.Receipt, dailyCapCents int64) (model.Donation, model.Project, error)
+	// ApplyRefund atomically refunds a donation under the store write lock. It
+	// re-reads the live donation record and rejects the transition when it is no
+	// longer confirmed (returns ErrDonationNotConfirmed with nothing
+	// persisted), so a single donation can only be refunded once even under
+	// concurrent Refund requests. The second refund observes the now-refunded
+	// record and returns a conflict without persisting any ledger entry or
+	// raised deduction. It also re-checks the project's available balance
+	// (raised - spent) under the same lock before mutating state.
 	ApplyRefund(ctx context.Context, d model.Donation, p model.Project, u model.User, entry model.LedgerEntry) (model.Donation, model.Project, error)
 	// ApplyPublishedExpense atomically publishes an expense under the store
 	// write lock. When adminFeeRateBP > 0 and the expense is an admin fee, it

@@ -574,3 +574,47 @@ func TestConcurrentOfflineConfirmationIsIdempotent(t *testing.T) {
 		t.Fatalf("successful confirmations=%d, raised=%d, donation ledger entries=%d", successes, project.RaisedCents, incomeCount)
 	}
 }
+
+func TestConcurrentRefundsAreIdempotent(t *testing.T) {
+	now := time.Date(2026, 8, 21, 22, 0, 0, 0, time.UTC)
+	base := store.NewMemoryStore(nil, nil)
+	st := &synchronizedDonationReadStore{Store: base, allRead: make(chan struct{})}
+	hasher := auth.NewPasswordHasher()
+	svc := NewServices(st, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: now}, DefaultLimits())
+	ctx := context.Background()
+	orgUser := mustUser(t, st, hasher, "orgrefund", "org123x", model.RoleOrg)
+	_ = mustOrg(t, svc, st, orgUser)
+	donor := mustUser(t, st, hasher, "refunddonor", "pass123", model.RoleDonor)
+	other := mustUser(t, st, hasher, "refundother", "pass123", model.RoleDonor)
+	p := publishedProject(t, svc, st, orgUser, now)
+	// Seed a second confirmed donation so the project keeps a positive available
+	// balance after the target donation is refunded. Without it the second
+	// refund would fail on ErrInsufficientBalance rather than the status guard,
+	// which would not exercise the double-refund race the fix targets.
+	if _, err := svc.Donation.Donate(ctx, other, p.ID, model.DonateRequest{AmountCents: 20_000, Channel: model.ChannelWechat}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := svc.Donation.Donate(ctx, donor, p.ID, model.DonateRequest{AmountCents: 15_000, Channel: model.ChannelWechat})
+	if err != nil { t.Fatal(err) }
+	st.target = target.ID
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { _, err := svc.Donation.Refund(ctx, donor, target.ID); errs <- err }()
+	}
+	var successes int
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err == nil {
+			successes++
+			continue
+		} else if !errors.Is(err, model.ErrDonationNotConfirmed) {
+			t.Fatalf("unexpected refund error: %v", err)
+		}
+	}
+	project, err := st.GetProject(ctx, p.ID); if err != nil { t.Fatal(err) }
+	entries, err := st.ListLedgerByProject(ctx, p.ID); if err != nil { t.Fatal(err) }
+	var refundCount int
+	for _, entry := range entries { if entry.Type == model.LedgerRefund && entry.RefID == target.ID { refundCount++ } }
+	if successes != 1 || refundCount != 1 || project.RaisedCents != 20_000 {
+		t.Fatalf("successful refunds=%d, refund ledger entries=%d, raised=%d", successes, refundCount, project.RaisedCents)
+	}
+}
